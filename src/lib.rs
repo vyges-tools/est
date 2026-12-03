@@ -28,6 +28,7 @@ pub mod placement;
 pub mod rc;
 pub mod modes;
 pub mod network;
+pub mod order;
 pub mod spef;
 
 /// The `vyges-est` command-line entry (the binary's `main`), built into the library too so a

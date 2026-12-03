@@ -530,12 +530,13 @@ fn estimate_wire_parasitic_steiner(db: &Db, timing: &Timing<'_>, skips: &Skips, 
 /// pins, the driver's index among them, and the tree — `None` with fewer than two pins or one not
 /// placed.
 ///
-/// ⚠️ The sort is `std::sort` — unstable. On pins sharing a location the reference's order is its
-/// algorithm's; a tie is kept in `connectedPinIterator` order here (libc++'s small-range insertion
-/// sort does the same), which the corpus has not yet contradicted.
+/// The sort is `std::sort` — unstable: pins sharing a location are in `connectedPinIterator` order
+/// on a net of fewer than 24 pins, and above that where libc++'s partitioning leaves them
+/// ([`crate::order`]). Placement before legalization puts several loads on one point.
 pub fn make_steiner_tree(drvr: &PinLoc, pins: &[PinLoc], alpha: f32, stt: SteinerBuilder<'_>) -> (Vec<PinLoc>, Option<usize>, Option<SteinerTree>) {
-    let mut pinlocs = pins.to_vec();
-    pinlocs.sort_by_key(|p| (p.x, p.y));
+    let mut keyed: Vec<((i32, i32), usize)> = pins.iter().enumerate().map(|(k, p)| ((p.x, p.y), k)).collect();
+    crate::order::libcxx_sort_by(&mut keyed, |a, b| a.0 < b.0);
+    let pinlocs: Vec<PinLoc> = keyed.iter().map(|&(_, k)| pins[k].clone()).collect();
     let drvr_idx = pinlocs.iter().position(|p| p.name == drvr.name);
     if pinlocs.len() < 2 || pinlocs.iter().any(|p| !p.placed) {
         return (pinlocs, drvr_idx, None);
@@ -651,6 +652,18 @@ mod tests {
 
     fn pin(name: &str, is_port: bool) -> PinLoc {
         PinLoc { name: name.into(), is_port, x: 0, y: 0, placed: true }
+    }
+
+    /// Reference rule (`makeSteinerTree` sorts the pins by location with `std::sort`): above 24 pins
+    /// those sharing a location are where libc++'s partitioning leaves them, not in the order they
+    /// came. 30 pins on four points; the order is libc++'s own for those keys.
+    #[test]
+    fn pins_at_one_location_are_in_the_references_sort_order() {
+        let pins: Vec<PinLoc> = (0..30).map(|i| PinLoc { x: i * 7 % 4, ..pin(&format!("u{i}/A"), false) }).collect();
+        let no_tree = |_: &[i32], _: &[i32], _: usize, _: f32| SttTree { deg: 0, branch: Vec::new() };
+        let names: Vec<String> = make_steiner_tree(&pins[0], &pins, 0.0, &no_tree).0.into_iter().map(|p| p.name).collect();
+        let libcxx = [8, 28, 24, 20, 4, 16, 0, 12, 15, 11, 7, 19, 3, 23, 27, 10, 14, 6, 18, 22, 2, 26, 9, 13, 5, 17, 21, 25, 1, 29];
+        assert_eq!(names, libcxx.map(|i: i32| format!("u{i}/A")));
     }
 
     /// Reference rule (odb `dbNet::getFirstDriverTerm` at the f11b4276 pin, `2a3442396f`): block
