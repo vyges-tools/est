@@ -225,6 +225,23 @@ impl Rc {
         (get(&self.layer_res), get(&self.layer_cap))
     }
 
+    /// `layerRC(layer, res, cap)` with no scene (OpenROAD #12450, `fa557c5c22`, at the b6cfa691
+    /// pin): the LARGEST resistance and capacitance over the scenes, so a router reads the slowest
+    /// corner's RC. Each scene that never set the layer (0) falls back to the LEF value on its own
+    /// (`lef`: [`lef_layer_rc`]) BEFORE the maximum; with no scene at all, the LEF value.
+    pub fn layer_rc_max(&self, number: i32, lef: (f64, f64)) -> (f64, f64) {
+        if self.scenes.is_empty() {
+            return lef;
+        }
+        let (mut res, mut cap) = (0.0f64, 0.0f64);
+        for k in 0..self.scenes.len() {
+            let (r, c) = self.layer_rc(number, k);
+            res = res.max(if r == 0.0 { lef.0 } else { r });
+            cap = cap.max(if c == 0.0 { lef.1 } else { c });
+        }
+        (res, cap)
+    }
+
     /// `set_layer_rc [-layer l | -via v] [-capacitance c] [-resistance r] [-corner c]`.
     pub fn set_layer_rc(&mut self, db: &mut Db, units: Units, args: &[String]) -> Res<()> {
         let (keys, _) = parse_key_args(args, &["-layer", "-via", "-capacitance", "-resistance", "-corner"], &[])?;
@@ -515,6 +532,32 @@ pub fn dblayer_wire_rc(db: &Db, layer: &str) -> (f64, f64) {
     (res_per_micron * 1e6, cap_pf_per_micron * 1e-12 * 1e6)
 }
 
+/// [`Rc::layer_rc_max`] of a technology layer by name, its LEF fallback read from the database
+/// ([`lef_layer_rc`]): what a router asks `ParasiticsService::layerRC` for.
+pub fn layer_rc_max_of(rc: &Rc, db: &Db, layer: &str) -> Result<(f64, f64), String> {
+    let kind = db.layer_get_type(layer).map_err(|e| e.to_string())?;
+    let width_um = f64::from(db.layer_get_width(layer)) / f64::from(db.tech_get_db_units_per_micron());
+    let lef = lef_layer_rc(&kind, width_um, db.layer_get_resistance(layer), db.layer_get_capacitance(layer), db.layer_get_edge_capacitance(layer));
+    Ok(rc.layer_rc_max(db.layer_get_number(layer), lef))
+}
+
+/// The LEF fallback of [`Rc::layer_rc_max`] (`MakeWireParasitics::layerRC` /
+/// `getCutLayerRes` without `set_layer_rc`): a cut layer its per-cut resistance and no
+/// capacitance; a routing layer, per metre, the resistance per square over the width (0 for a
+/// zero width) and `width * area_cap + 2 * edge_cap`; any other layer nothing. `kind` is the
+/// layer's type (`CUT`, `ROUTING`, ...), `width_um` its width in microns, `res`/`area_cap`/
+/// `edge_cap` its LEF values.
+pub fn lef_layer_rc(kind: &str, width_um: f64, res: f64, area_cap: f64, edge_cap: f64) -> (f64, f64) {
+    match kind {
+        "CUT" => (res, 0.0),
+        "ROUTING" => {
+            let r = if width_um > 0.0 { 1e6 * res / width_um } else { 0.0 };
+            (r, 1e-6 * (width_um * area_cap + 2.0 * edge_cap))
+        }
+        _ => (0.0, 0.0),
+    }
+}
+
 /// C's `%.17g` (the reference trace's `{:.17g}`): 17 significant digits, fixed notation when the
 /// exponent is in `-4..17`, scientific otherwise, trailing zeros removed, a two-digit exponent.
 pub fn fmt_g17(v: f64) -> String {
@@ -544,6 +587,29 @@ pub fn fmt_g(v: f64, p: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Rule (`EstimateParasitics::layerRC(layer, res, cap)`, OpenROAD #12450 / `fa557c5c22` at the
+    /// b6cfa691 pin): the maximum over scenes, each scene that never set the layer reading the LEF
+    /// value first — so a scene with a SMALLER set value than LEF still yields the LEF value via
+    /// another unset scene, and a set value larger than LEF wins. No scenes: LEF.
+    #[test]
+    fn layer_rc_max_is_over_scenes_with_a_per_scene_lef_fallback() {
+        let mut rc = Rc { scenes: vec!["ss".into(), "ff".into(), "tt".into()], ..Rc::default() };
+        rc.layer_res.insert(3, vec![5.0, 0.0, 1.0]);
+        rc.layer_cap.insert(3, vec![1.0, 0.5, 0.0]);
+        // res: max(5, lef 2, 1) = 5; cap: max(1, 0.5, lef 3) = 3
+        assert_eq!(rc.layer_rc_max(3, (2.0, 3.0)), (5.0, 3.0));
+        // a layer never set: LEF everywhere
+        assert_eq!(rc.layer_rc_max(4, (2.0, 3.0)), (2.0, 3.0));
+        // every scene set below LEF: no fallback, the set maximum
+        rc.layer_res.insert(5, vec![0.5, 0.25, 0.75]);
+        rc.layer_cap.insert(5, vec![0.5, 0.25, 0.75]);
+        assert_eq!(rc.layer_rc_max(5, (2.0, 3.0)), (0.75, 0.75));
+        assert_eq!(Rc::default().layer_rc_max(5, (2.0, 3.0)), (2.0, 3.0));
+        assert_eq!(lef_layer_rc("CUT", 0.1, 4.5, 1.0, 1.0), (4.5, 0.0));
+        assert_eq!(lef_layer_rc("ROUTING", 0.0, 4.5, 1.0, 1.0), (0.0, 2e-6));
+        assert_eq!(lef_layer_rc("MASTERSLICE", 0.1, 4.5, 1.0, 1.0), (0.0, 0.0));
+    }
 
     /// `%.17g` as the reference trace printed these values.
     #[test]
