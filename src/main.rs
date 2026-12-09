@@ -142,6 +142,7 @@ fn run(job: &Value) -> Result<Value, String> {
             "estimate_parasitics" => {
                 let tech = db.tech_get_name();
                 if args.iter().any(|a| a == "-global_routing") {
+                    global_routing_check(design_is_placed(&db), guide_routes(&db))?;
                     return Err("estimate_parasitics -global_routing: not modelled".into());
                 }
                 // No flag (OpenROAD cf9e5840e36, in at 4155ac3): `designParasiticsSrc` picks the
@@ -272,9 +273,7 @@ fn design_parasitics_src(db: &Db, rc: &Rc, tech: &str, spef_read: bool) -> Resul
     if !design_is_placed(db) {
         return Err("[ERROR EST-0009] The design is not placed: no parasitics to estimate.".into());
     }
-    if db.net_names().iter().any(|n| db.num_net_get_guides(n) > 0) {
-        return Err("estimate_parasitics: the database holds global routes, so the source is global routing: not modelled".into());
-    }
+    flagless_routes_check(guide_routes(db))?;
     for (k, scene) in rc.scenes.iter().enumerate() {
         let v = rc.resolved(tech, k);
         if (v[2] + v[3]) / 2.0 == 0.0 {
@@ -284,6 +283,61 @@ fn design_parasitics_src(db: &Db, rc: &Rc, tech: &str, spef_read: bool) -> Resul
         }
     }
     Ok(true)
+}
+
+/// What `GlobalRouter::loadGuidesFromDB` makes of the nets' guides: whether there are routes at
+/// all, and whether ANY guide is congested (`is_congested_`) or written by detailed routing
+/// (`routes_from_droute_guides_`, `dbGuide::isFromDetailedRoute`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct GuideRoutes {
+    any: bool,
+    congested: bool,
+    from_detailed_route: bool,
+}
+
+fn guide_routes(db: &Db) -> GuideRoutes {
+    let mut r = GuideRoutes::default();
+    for net in db.net_names() {
+        for i in 0..db.num_net_get_guides(&net) {
+            r.any = true;
+            r.congested |= db.guide_is_congested(&net, i);
+            r.from_detailed_route |= db.guide_is_from_detailed_route(&net, i);
+        }
+    }
+    r
+}
+
+/// `designParasiticsSrc` past the placement check (OpenROAD #11872 at the b6cfa691 pin): the
+/// guides are usable global routes (`canEstimateFromGlobalRoutes`: routes, none congested, none
+/// from detailed routing) — the global-routing source, refused here as `-global_routing` is; else
+/// congested routes are EST-0020; else (no guides, or guides written by detailed routing) the
+/// search goes on to placement.
+fn flagless_routes_check(r: GuideRoutes) -> Result<(), String> {
+    if r.any && !r.congested && !r.from_detailed_route {
+        return Err("estimate_parasitics: the database holds global routes, so the source is global routing: not modelled".into());
+    }
+    if r.any && r.congested {
+        return Err("[ERROR EST-0020] The global routes are congested. Use global_route -allow_congestion to estimate parasitics from them.".into());
+    }
+    Ok(())
+}
+
+/// `estimate_parasitics -global_routing` (EstimateParasitics.tcl, then `checkParasiticsSrc`), up
+/// to the estimate itself: routes (`grt::have_routes`: placed, guides, none congested) written by
+/// detailed routing are EST-0021, before any state changes; congested routes EST-0008; no routes
+/// EST-0005. `Ok`: usable global routes, the estimate the caller does not model.
+fn global_routing_check(placed: bool, r: GuideRoutes) -> Result<(), String> {
+    let have_routes = placed && r.any && !r.congested;
+    if have_routes && r.from_detailed_route {
+        return Err("[ERROR EST-0021] The database guides come from detailed routing and cannot rebuild global routes. Use estimate_parasitics -placement or read_spef.".into());
+    }
+    if !have_routes && placed && r.any {
+        return Err("[ERROR EST-0008] The global routes are congested. Use global_route -allow_congestion to estimate parasitics from them.".into());
+    }
+    if !have_routes {
+        return Err("[ERROR EST-0005] Run global_route before estimating parasitics for global routing.".into());
+    }
+    Ok(())
 }
 
 /// `EstimateParasitics::parasiticsSource`: `spef` once a SPEF was read, else the last estimate's
@@ -374,7 +428,7 @@ const DESCRIBE: &str = r#"{
     "input_hash covers the argument vector, not the content of the job file or of the design files it names.",
     "status is one of estimated, vacuous, refused or error. VACUOUS IS NOT ESTIMATED: no net was estimated, either because no estimate step ran or because every corner lacked signal wire capacitance (EST-0018, where the reference estimates nothing either). The declared assertion passes only on estimated. Exit status is 0 for estimated, 2 for vacuous and for error, 3 for refused.",
     "Correlated against the reference at pin 27288f5c90265ae5296b2f5a9fa6e8714fa191ad, 2026-10-12, comparing every SPEF byte for byte against a fresh reference run: 9 of 9 cases of the reference's own estimate_parasitics -placement tests with 0 differing lines, and 191 of 192 cases across the rest of its regression suite that call it, 22,484 nets exact; the one corpus case not scored fails while the reference prepares it. Earlier, at pin da9f29f18b6487825aa880597176e0fa97110b31, 2026-10-02, comparing every SPEF byte for byte against a fresh reference run: 9 of 9 cases of the reference's own estimate_parasitics -placement tests, and 185 of 186 cases across the rest of its regression suite that call it, 21,637 nets, 0 differing lines; the one corpus case not scored fails in the reference itself. The logic simulation that decides constant drivers matches the reference reading the same database pin for pin on every one of those designs. A NUMBER HERE MEANS NOTHING WITHOUT THE BUILD: the pin is part of the claim.",
-    "Only the placement source is modelled: -placement, and estimate_parasitics with no flag, which picks the source as the reference does (placement for a job, which runs no router; a database holding global routes is refused) and raises the reference's errors for an unplaced design (EST-0009) and missing wire capacitance (EST-0014). estimate_parasitics -global_routing is refused as a command; the library's global-route network (the wire module) is used by the router, not by this command.",
+    "Only the placement source is modelled: -placement, and estimate_parasitics with no flag, which picks the source as the reference does (placement for a job, which runs no router; a database holding global routes is refused, guides written by detailed routing are not global routes) and raises the reference's errors for an unplaced design (EST-0009), congested routes (EST-0020) and missing wire capacitance (EST-0014). estimate_parasitics -global_routing is refused as a command, after the reference's own errors (no routes EST-0005, congested EST-0008, guides from detailed routing EST-0021); the library's global-route network (the wire module) is used by the router, not by this command.",
     "REFUSED rather than approximated: liberty latch_bank groups; set_case_analysis, set_logic_*, set_disable_timing, create_generated_clock, set_sense and set_clock_sense, which change which pins are clocks without touching the database.",
     "Units, cell clock pins and constant outputs come from the FIRST liberty library read, as the timer's do. RC commands before any liberty read are refused: the timer's default units are not modelled. set_wire_rc checks its selectors before that, as the reference does: both -tech and -redistribution_layer (EST-0028) or an unknown -tech (EST-0030) is an error, and -redistribution_layer alone is refused (RDL chips are not modelled).",
     "Every value is single precision where the reference's is: Tcl doubles are narrowed to float at the command boundary, resistances and capacitances are summed as float, and SPEF values are printed as %g with six significant digits after a float division by the unit scale.",
@@ -828,5 +882,32 @@ mod descriptor_tests {
             assert!(USAGE.contains(step), "USAGE does not name the `{step}` step");
             assert!(include_str!("main.rs").contains(&format!("\"{step}\" =>")), "`{step}` is not a step");
         }
+    }
+}
+
+#[cfg(test)]
+mod guide_source_tests {
+    use super::{flagless_routes_check, global_routing_check, GuideRoutes};
+
+    /// Rule (OpenROAD #11872, `canEstimateFromGlobalRoutes` / `checkParasiticsSrc` at the b6cfa691
+    /// pin): guides marked as written by detailed routing are not global routes. With no flag the
+    /// source falls through to placement; `-global_routing` is EST-0021, ahead of the
+    /// not-modelled refusal of real global routes. A single marked guide is enough.
+    #[test]
+    fn guides_from_detailed_routing_are_not_global_routes() {
+        let none = GuideRoutes::default();
+        let gr = GuideRoutes { any: true, ..none };
+        let dr = GuideRoutes { from_detailed_route: true, ..gr };
+        let congested = GuideRoutes { congested: true, ..gr };
+        assert_eq!(flagless_routes_check(none), Ok(()));
+        assert_eq!(flagless_routes_check(dr), Ok(()), "detailed-route guides: placement");
+        assert!(flagless_routes_check(gr).unwrap_err().contains("not modelled"));
+        assert!(flagless_routes_check(congested).unwrap_err().starts_with("[ERROR EST-0020]"));
+        assert!(flagless_routes_check(GuideRoutes { congested: true, ..dr }).unwrap_err().starts_with("[ERROR EST-0020]"));
+        assert!(global_routing_check(true, dr).unwrap_err().starts_with("[ERROR EST-0021]"));
+        assert_eq!(global_routing_check(true, gr), Ok(()));
+        assert!(global_routing_check(true, congested).unwrap_err().starts_with("[ERROR EST-0008]"));
+        assert!(global_routing_check(true, none).unwrap_err().starts_with("[ERROR EST-0005]"));
+        assert!(global_routing_check(false, dr).unwrap_err().starts_with("[ERROR EST-0005]"), "unplaced: no routes");
     }
 }
